@@ -1,0 +1,7 @@
+*.o
+/the_pledge
+/the_turn
+/the_prestige
+/sigalrm
+/signaldeadlock
+/sigalrm_pending_trick

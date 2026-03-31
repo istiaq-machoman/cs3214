@@ -1,0 +1,497 @@
+/*
+ * cush - the customizable shell.
+ *
+ * Developed by Godmar Back for CS 3214 Summer 2020 
+ * Virginia Tech.  Augmented to use posix_spawn in Fall 2021.
+ */
+#define _GNU_SOURCE    1
+#include <stdio.h>
+#include <readline/readline.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <sys/wait.h>
+#include <assert.h>
+#include <signal.h>
+#include <spawn.h>
+#include <fcntl.h>
+
+#include "termstate_management.h"
+#include "signal_support.h"
+#include "shell-ast.h"
+#include "utils.h"
+
+extern char **environ;
+
+static void handle_child_status(pid_t pid, int status);
+
+static void
+usage(char *progname)
+{
+    printf("Usage: %s -h\n"
+        " -h            print this help\n",
+        progname);
+
+    exit(EXIT_SUCCESS);
+}
+
+static char *
+build_prompt(void)
+{
+    return strdup("cush> ");
+}
+
+enum job_status {
+    FOREGROUND,
+    BACKGROUND,
+    STOPPED,
+    NEEDSTERMINAL,
+};
+
+struct job {
+    struct list_elem elem;
+    struct ast_pipeline *pipe;
+    int     jid;
+    enum job_status status;
+    int  num_processes_alive;
+    struct termios saved_tty_state;
+
+    pid_t pgid;
+    pid_t pids[256];
+    int npids;
+};
+
+#define MAXJOBS (1<<16)
+static struct list job_list;
+
+static struct job * jid2job[MAXJOBS];
+
+#define MAXPID 32768
+static struct job * pid2job[MAXPID];
+
+static struct job *
+get_job_from_jid(int jid)
+{
+    if (jid > 0 && jid < MAXJOBS && jid2job[jid] != NULL)
+        return jid2job[jid];
+    return NULL;
+}
+
+static struct job *
+add_job(struct ast_pipeline *pipe)
+{
+    struct job * job = malloc(sizeof *job);
+    job->pipe = pipe;
+    job->num_processes_alive = 0;
+    job->pgid = 0;
+    job->npids = 0;
+    list_push_back(&job_list, &job->elem);
+    for (int i = 1; i < MAXJOBS; i++) {
+        if (jid2job[i] == NULL) {
+            jid2job[i] = job;
+            job->jid = i;
+            return job;
+        }
+    }
+    fprintf(stderr, "Maximum number of jobs exceeded\n");
+    abort();
+    return NULL;
+}
+
+static void
+delete_job(struct job *job)
+{
+    int jid = job->jid;
+    assert(jid != -1);
+    jid2job[jid]->jid = -1;
+    jid2job[jid] = NULL;
+    ast_pipeline_free(job->pipe);
+    free(job);
+}
+
+static const char *
+get_status(enum job_status status)
+{
+    switch (status) {
+    case FOREGROUND:
+        return "Foreground";
+    case BACKGROUND:
+        return "Running";
+    case STOPPED:
+        return "Stopped";
+    case NEEDSTERMINAL:
+        return "Stopped (tty)";
+    default:
+        return "Unknown";
+    }
+}
+
+static void
+print_cmdline(struct ast_pipeline *pipeline)
+{
+    struct list_elem * e = list_begin (&pipeline->commands); 
+    for (; e != list_end (&pipeline->commands); e = list_next(e)) {
+        struct ast_command *cmd = list_entry(e, struct ast_command, elem);
+        if (e != list_begin(&pipeline->commands))
+            printf("| ");
+        char **p = cmd->argv;
+        printf("%s", *p++);
+        while (*p)
+            printf(" %s", *p++);
+    }
+}
+
+static void
+print_job(struct job *job)
+{
+    printf("[%d]\t%s\t\t(", job->jid, get_status(job->status));
+    print_cmdline(job->pipe);
+    printf(")\n");
+}
+
+static void
+sigchld_handler(int sig, siginfo_t *info, void *_ctxt)
+{
+    pid_t child;
+    int status;
+    assert(sig == SIGCHLD);
+    while ((child = waitpid(-1, &status, WUNTRACED|WNOHANG|WCONTINUED)) > 0) {
+        handle_child_status(child, status);
+    }
+}
+
+static void
+wait_for_job(struct job *job)
+{
+    assert(signal_is_blocked(SIGCHLD));
+    while (job->status == FOREGROUND && job->num_processes_alive > 0) {
+        int status;
+        pid_t child = waitpid(-1, &status, WUNTRACED);
+        if (child != -1)
+            handle_child_status(child, status);
+        else
+            utils_fatal_error("waitpid failed, see code for explanation");
+    }
+}
+
+static void
+handle_child_status(pid_t pid, int status)
+{
+    assert(signal_is_blocked(SIGCHLD));
+    if (pid < 0 || pid >= MAXPID) return;
+    struct job *j = pid2job[pid];
+    if (!j) return;
+    if (WIFSTOPPED(status)) {
+        j->status = STOPPED;
+        termstate_save(&j->saved_tty_state);
+    } else if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        j->num_processes_alive--;
+    } else if (WIFCONTINUED(status)) {
+        if (j->status == STOPPED)
+            j->status = BACKGROUND;
+    }
+}
+
+static void
+cleanup_jobs(void)
+{
+    signal_block(SIGCHLD);
+    struct list_elem *e = list_begin(&job_list);
+    while (e != list_end(&job_list)) {
+        struct job *j = list_entry(e, struct job, elem);
+        struct list_elem *next = list_next(e);
+        if (j->num_processes_alive == 0) {
+            list_remove(e);
+            delete_job(j);
+        }
+        e = next;
+    }
+    signal_unblock(SIGCHLD);
+}
+
+static struct job*
+find_job_by_jid(int jid)
+{
+    return get_job_from_jid(jid);
+}
+
+static void
+builtin_jobs(void)
+{
+    struct list_elem *e;
+    for (e = list_begin(&job_list); e != list_end(&job_list); e = list_next(e)) {
+        struct job *j = list_entry(e, struct job, elem);
+        print_job(j);
+    }
+}
+
+static void
+put_job_in_foreground(struct job *j)
+{
+    j->status = FOREGROUND;
+    termstate_give_terminal_to(&j->saved_tty_state, j->pgid);
+    kill(-j->pgid, SIGCONT);
+    signal_block(SIGCHLD);
+    wait_for_job(j);
+    signal_unblock(SIGCHLD);
+    termstate_give_terminal_back_to_shell();
+}
+
+static void
+put_job_in_background(struct job *j)
+{
+    j->status = BACKGROUND;
+    kill(-j->pgid, SIGCONT);
+}
+
+static void
+spawn_pipeline(struct ast_pipeline *pipe)
+{
+    struct job *j = add_job(pipe);
+    signal_block(SIGCHLD);
+
+    int n = list_size(&pipe->commands);
+    int pipes[2*n];
+    memset(pipes, -1, sizeof(pipes));
+
+    int idx = 0;
+    struct list_elem *e;
+    for (e = list_begin(&pipe->commands); e != list_end(&pipe->commands); e = list_next(e)) {
+        if (list_next(e) != list_end(&pipe->commands)) {
+            pipe2(&pipes[idx*2], O_CLOEXEC);
+        }
+        idx++;
+    }
+
+    idx = 0;
+    e = list_begin(&pipe->commands);
+    int cmd_i = 0;
+    pid_t firstpid = 0;
+
+    while (e != list_end(&pipe->commands)) {
+        struct ast_command *cmd = list_entry(e, struct ast_command, elem);
+
+        posix_spawn_file_actions_t actions;
+        posix_spawnattr_t attrs;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawnattr_init(&attrs);
+
+        if (cmd_i < n-1) {
+            posix_spawn_file_actions_add_dup2(&actions, pipes[2*cmd_i+1], STDOUT_FILENO);
+        }
+        if (cmd_i > 0) {
+            posix_spawn_file_actions_add_dup2(&actions, pipes[2*(cmd_i-1)], STDIN_FILENO);
+        }
+
+        if (pipe->iored_input && cmd_i == 0) {
+            posix_spawn_file_actions_add_open(&actions, STDIN_FILENO, pipe->iored_input, O_RDONLY, 0);
+        }
+        if (pipe->iored_output && cmd_i == n-1) {
+            if (pipe->append_to_output) {
+                posix_spawn_file_actions_add_open(&actions, STDOUT_FILENO, pipe->iored_output, O_CREAT|O_WRONLY|O_APPEND, 0666);
+            } else {
+                posix_spawn_file_actions_add_open(&actions, STDOUT_FILENO, pipe->iored_output, O_CREAT|O_WRONLY|O_TRUNC, 0666);
+            }
+        }
+        if (cmd->dup_stderr_to_stdout) {
+            posix_spawn_file_actions_add_dup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+        }
+
+        for (int i = 0; i < 2*n; i++) {
+            if (pipes[i] != -1) {
+                posix_spawn_file_actions_add_close(&actions, pipes[i]);
+            }
+        }
+
+        short flags = POSIX_SPAWN_SETPGROUP;
+        posix_spawnattr_setflags(&attrs, flags);
+        if (cmd_i == 0) {
+            posix_spawnattr_setpgroup(&attrs, 0);
+        } else {
+            posix_spawnattr_setpgroup(&attrs, j->pgid);
+        }
+
+        pid_t cpid;
+        posix_spawnp(&cpid, cmd->argv[0], &actions, &attrs, cmd->argv, environ);
+
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attrs);
+
+        if (cmd_i == 0) {
+            j->pgid = cpid;
+            firstpid = cpid;
+        }
+        if (cpid < MAXPID) {
+            pid2job[cpid] = j;
+        }
+        j->pids[j->npids++] = cpid;
+        j->num_processes_alive++;
+
+        cmd_i++;
+        e = list_next(e);
+    }
+
+    for (int i = 0; i < 2*n; i++) {
+        if (pipes[i] != -1) {
+            close(pipes[i]);
+        }
+    }
+
+    if (!pipe->bg_job) {
+        j->status = FOREGROUND;
+        termstate_give_terminal_to(NULL, j->pgid);
+        kill(-j->pgid, SIGCONT);
+        wait_for_job(j);
+        termstate_give_terminal_back_to_shell();
+    } else {
+        j->status = BACKGROUND;
+        kill(-j->pgid, SIGCONT);
+    }
+    signal_unblock(SIGCHLD);
+}
+
+int
+main(int ac, char *av[])
+{
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    int opt;
+    while ((opt = getopt(ac, av, "h")) > 0) {
+        switch (opt) {
+        case 'h':
+            usage(av[0]);
+            break;
+        }
+    }
+    list_init(&job_list);
+    signal_set_handler(SIGCHLD, sigchld_handler);
+    termstate_init();
+
+    for (;;) {
+        assert(!signal_is_blocked(SIGCHLD));
+        assert(termstate_get_current_terminal_owner() == getpgrp());
+        char * prompt = isatty(0) ? build_prompt() : NULL;
+        char * cmdline = readline(prompt);
+        free (prompt);
+        if (cmdline == NULL)
+            break;
+        struct ast_command_line * cline = ast_parse_command_line(cmdline);
+        free (cmdline);
+        if (cline == NULL)
+            continue;
+        if (list_empty(&cline->pipes)) {
+            ast_command_line_free(cline);
+            continue;
+        }
+        ast_command_line_print(cline);
+
+        struct list_elem *e = list_begin(&cline->pipes);
+        while (e != list_end(&cline->pipes)) {
+            struct ast_pipeline *pipe = list_entry(e, struct ast_pipeline, elem);
+            if (list_size(&pipe->commands) == 1) {
+                struct ast_command *c = list_entry(list_begin(&pipe->commands), struct ast_command, elem);
+                char *cmd = c->argv[0];
+                if (!strcmp(cmd, "exit")) {
+                    ast_command_line_free(cline);
+                    cleanup_jobs();
+                    return 0;
+                } else if (!strcmp(cmd, "jobs")) {
+                    builtin_jobs();
+                } else if (!strcmp(cmd, "fg")) {
+                    if (c->argv[1]) {
+                        struct job *j = find_job_by_jid(atoi(c->argv[1]));
+                        if (j) put_job_in_foreground(j);
+                    }
+                } else if (!strcmp(cmd, "bg")) {
+                    if (c->argv[1]) {
+                        struct job *j = find_job_by_jid(atoi(c->argv[1]));
+                        if (j) put_job_in_background(j);
+                    }
+                } else if (!strcmp(cmd, "kill")) {
+                    if (c->argv[1]) {
+                        struct job *j = find_job_by_jid(atoi(c->argv[1]));
+                        if (j) kill(-j->pgid, SIGTERM);
+                    }
+                } else if (!strcmp(cmd, "stop")) {
+                    if (c->argv[1]) {
+                        struct job *j = find_job_by_jid(atoi(c->argv[1]));
+                        if (j) kill(-j->pgid, SIGSTOP);
+                    }
+                } else {
+                    spawn_pipeline(pipe);
+                }
+            } else {
+                spawn_pipeline(pipe);
+            }
+            e = list_next(e);
+        }
+        ast_command_line_free(cline);
+        cleanup_jobs();
+    }
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,9 @@
+{
+   ignore_intended_timeouts
+   Helgrind:PthAPIerror
+   fun:sem_timedwait_WRK
+   fun:sem_timedwait@*
+   ...
+   fun:start_thread
+   fun:clone
+}

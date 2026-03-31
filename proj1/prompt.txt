@@ -1,0 +1,790 @@
+The project involves developing a Unix-like job control shell that can manage processes and execute commands. The focus is on implementing process management, job control, and system call handling while ensuring functionality similar to Bash. Implement the missing or incomplete functions. Be as minimal as possible with no error checks, but keep the original comments, and do not add new comments.  
+
+The shell should accept user commands, execute them, and support built-in commands (jobs, fg, bg, kill, stop, exit).
+It must support foreground and background jobs, allowing users to manage running processes.
+The shell should handle signals like SIGINT (Ctrl+C) and SIGTSTP (Ctrl+Z) correctly. Pipes and I/O Redirection: Implementing | for piping and < > >> for I/O redirection. Terminal State Management: The shell should restore terminal settings when switching between jobs (e.g., when resuming a paused vim session). Using posix_spawn Instead of fork(): Encouraged to use posix_spawn for better handling of multithreaded environments. Handling SIGCHLD Signals: The shell should catch SIGCHLD to track process status changes (e.g., termination, stop, or continuation).
+Process Groups: Each job should be a process group, enabling collective signal handling (e.g., terminating an entire job).
+Managing Access to Terminal: The shell should manage foreground process groups and allow background jobs to run without interfering with the terminal.
+
+
+
+the cush.c file: 
+/*
+ * cush - the customizable shell.
+ *
+ * Developed by Godmar Back for CS 3214 Summer 2020 
+ * Virginia Tech.  Augmented to use posix_spawn in Fall 2021.
+ */
+#define _GNU_SOURCE    1
+#include <stdio.h>
+#include <readline/readline.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <sys/wait.h>
+#include <assert.h>
+//Hello. I like Biryani.
+/* Since the handed out code contains a number of unused functions. */
+#pragma GCC diagnostic ignored "-Wunused-function"
+
+#include "termstate_management.h"
+#include "signal_support.h"
+#include "shell-ast.h"
+#include "utils.h"
+
+static void handle_child_status(pid_t pid, int status);
+
+static void
+usage(char *progname)
+{
+    printf("Usage: %s -h\n"
+        " -h            print this help\n",
+        progname);
+
+    exit(EXIT_SUCCESS);
+}
+//hello
+/* Build a prompt */
+static char *
+build_prompt(void)
+{
+    return strdup("cush> ");
+}
+
+enum job_status {
+    FOREGROUND,     /* job is running in foreground.  Only one job can be
+                       in the foreground state. */
+    BACKGROUND,     /* job is running in background */
+    STOPPED,        /* job is stopped via SIGSTOP */
+    NEEDSTERMINAL,  /* job is stopped because it was a background job
+                       and requires exclusive terminal access */
+};
+
+struct job {
+    struct list_elem elem;   /* Link element for jobs list. */
+    struct ast_pipeline *pipe;  /* The pipeline of commands this job represents */
+    int     jid;             /* Job id. */
+    enum job_status status;  /* Job status. */ 
+    int  num_processes_alive;   /* The number of processes that we know to be alive */
+    struct termios saved_tty_state;  /* The state of the terminal when this job was 
+                                        stopped after having been in foreground */
+
+    /* Add additional fields here if needed. */
+};
+
+/* Utility functions for job list management.
+ * We use 2 data structures: 
+ * (a) an array jid2job to quickly find a job based on its id
+ * (b) a linked list to support iteration
+ */
+#define MAXJOBS (1<<16)
+static struct list job_list;
+
+static struct job * jid2job[MAXJOBS];
+
+/* Return job corresponding to jid */
+static struct job * 
+get_job_from_jid(int jid)
+{
+    if (jid > 0 && jid < MAXJOBS && jid2job[jid] != NULL)
+        return jid2job[jid];
+
+    return NULL;
+}
+
+/* Add a new job to the job list */
+static struct job *
+add_job(struct ast_pipeline *pipe)
+{
+    struct job * job = malloc(sizeof *job);
+    job->pipe = pipe;
+    job->num_processes_alive = 0;
+    list_push_back(&job_list, &job->elem);
+    for (int i = 1; i < MAXJOBS; i++) {
+        if (jid2job[i] == NULL) {
+            jid2job[i] = job;
+            job->jid = i;
+            return job;
+        }
+    }
+    fprintf(stderr, "Maximum number of jobs exceeded\n");
+    abort();
+    return NULL;
+}
+
+/* Delete a job.
+ * This should be called only when all processes that were
+ * forked for this job are known to have terminated.
+ */
+static void
+delete_job(struct job *job)
+{
+    int jid = job->jid;
+    assert(jid != -1);
+    jid2job[jid]->jid = -1;
+    jid2job[jid] = NULL;
+    ast_pipeline_free(job->pipe);
+    free(job);
+}
+
+static const char *
+get_status(enum job_status status)
+{
+    switch (status) {
+    case FOREGROUND:
+        return "Foreground";
+    case BACKGROUND:
+        return "Running";
+    case STOPPED:
+        return "Stopped";
+    case NEEDSTERMINAL:
+        return "Stopped (tty)";
+    default:
+        return "Unknown";
+    }
+}
+
+/* Print the command line that belongs to one job. */
+static void
+print_cmdline(struct ast_pipeline *pipeline)
+{
+    struct list_elem * e = list_begin (&pipeline->commands); 
+    for (; e != list_end (&pipeline->commands); e = list_next(e)) {
+        struct ast_command *cmd = list_entry(e, struct ast_command, elem);
+        if (e != list_begin(&pipeline->commands))
+            printf("| ");
+        char **p = cmd->argv;
+        printf("%s", *p++);
+        while (*p)
+            printf(" %s", *p++);
+    }
+}
+
+/* Print a job */
+static void
+print_job(struct job *job)
+{
+    printf("[%d]\t%s\t\t(", job->jid, get_status(job->status));
+    print_cmdline(job->pipe);
+    printf(")\n");
+}
+
+/*
+ * Suggested SIGCHLD handler.
+ *
+ * Call waitpid() to learn about any child processes that
+ * have exited or changed status (been stopped, needed the
+ * terminal, etc.)
+ * Just record the information by updating the job list
+ * data structures.  Since the call may be spurious (e.g.
+ * an already pending SIGCHLD is delivered even though
+ * a foreground process was already reaped), ignore when
+ * waitpid returns -1.
+ * Use a loop with WNOHANG since only a single SIGCHLD 
+ * signal may be delivered for multiple children that have 
+ * exited. All of them need to be reaped.
+ */
+static void
+sigchld_handler(int sig, siginfo_t *info, void *_ctxt)
+{
+    pid_t child;
+    int status;
+
+    assert(sig == SIGCHLD);
+
+    while ((child = waitpid(-1, &status, WUNTRACED|WNOHANG)) > 0) {
+        handle_child_status(child, status);
+    }
+}
+
+/* Wait for all processes in this job to complete, or for
+ * the job no longer to be in the foreground.
+ * You should call this function from a) where you wait for
+ * jobs started without the &; and b) where you implement the
+ * 'fg' command.
+ * 
+ * Implement handle_child_status such that it records the 
+ * information obtained from waitpid() for pid 'child.'
+ *
+ * If a process exited, it must find the job to which it
+ * belongs and decrement num_processes_alive.
+ *
+ * However, note that it is not safe to call delete_job
+ * in handle_child_status because wait_for_job assumes that
+ * even jobs with no more num_processes_alive haven't been
+ * deallocated.  You should postpone deleting completed
+ * jobs from the job list until when your code will no
+ * longer touch them.
+ *
+ * The code below relies on `job->status` having been set to FOREGROUND
+ * and `job->num_processes_alive` having been set to the number of
+ * processes successfully forked for this job.
+ */
+static void
+wait_for_job(struct job *job)
+{
+    assert(signal_is_blocked(SIGCHLD));
+
+    while (job->status == FOREGROUND && job->num_processes_alive > 0) {
+        int status;
+
+        pid_t child = waitpid(-1, &status, WUNTRACED);
+
+        // When called here, any error returned by waitpid indicates a logic
+        // bug in the shell.
+        // In particular, ECHILD "No child process" means that there has
+        // already been a successful waitpid() call that reaped the child, so
+        // there's likely a bug in handle_child_status where it failed to update
+        // the "job" status and/or num_processes_alive fields in the required
+        // fashion.
+        // Since SIGCHLD is blocked, there cannot be races where a child's exit
+        // was handled via the SIGCHLD signal handler.
+        if (child != -1)
+            handle_child_status(child, status);
+        else
+            utils_fatal_error("waitpid failed, see code for explanation");
+    }
+}
+
+//padu
+
+static void
+handle_child_status(pid_t pid, int status)
+{
+    assert(signal_is_blocked(SIGCHLD));
+
+    /* To be implemented. 
+     * Step 1. Given the pid, determine which job this pid is a part of
+     *         (how to do this is not part of the provided code.)
+     * Step 2. Determine what status change occurred using the
+     *         WIF*() macros.
+     * Step 3. Update the job status accordingly, and adjust 
+     *         num_processes_alive if appropriate.
+     *         If a process was stopped, save the terminal state.
+     */
+
+}
+
+int
+main(int ac, char *av[])
+{
+    int opt;
+
+    /* Process command-line arguments. See getopt(3) */
+    while ((opt = getopt(ac, av, "h")) > 0) {
+        switch (opt) {
+        case 'h':
+            usage(av[0]);
+            break;
+        }
+    }
+
+    list_init(&job_list);
+    signal_set_handler(SIGCHLD, sigchld_handler);
+    termstate_init();
+
+    /* Read/eval loop. */
+    for (;;) {
+
+        /* If you fail this assertion, you were about to enter readline()
+         * while SIGCHLD is blocked.  This means that your shell would be
+         * unable to receive SIGCHLD signals, and thus would be unable to
+         * wait for background jobs that may finish while the
+         * shell is sitting at the prompt waiting for user input.
+         */
+        assert(!signal_is_blocked(SIGCHLD));
+
+        /* If you fail this assertion, you were about to call readline()
+         * without having terminal ownership.
+         * This would lead to the suspension of your shell with SIGTTOU.
+         * Make sure that you call termstate_give_terminal_back_to_shell()
+         * before returning here on all paths.
+         */
+        assert(termstate_get_current_terminal_owner() == getpgrp());
+
+        /* Do not output a prompt unless shell's stdin is a terminal */
+        char * prompt = isatty(0) ? build_prompt() : NULL;
+        char * cmdline = readline(prompt);
+        free (prompt);
+
+        if (cmdline == NULL)  /* User typed EOF */
+            break;
+
+        struct ast_command_line * cline = ast_parse_command_line(cmdline);
+        free (cmdline);
+        if (cline == NULL)                  /* Error in command line */
+            continue;
+
+        if (list_empty(&cline->pipes)) {    /* User hit enter */
+            ast_command_line_free(cline);
+            continue;
+        }
+
+        ast_command_line_print(cline);      /* Output a representation of
+                                               the entered command line */
+
+        /* Free the command line.
+         * This will free the ast_pipeline objects still contained
+         * in the ast_command_line.  Once you implement a job list
+         * that may take ownership of ast_pipeline objects that are
+         * associated with jobs you will need to reconsider how you
+         * manage the lifetime of the associated ast_pipelines.
+         * Otherwise, freeing here will cause use-after-free errors.
+         */
+        ast_command_line_free(cline);
+    }
+    return 0;
+}
+
+
+
+This is shell-ast.c
+/*
+ * shell-ast
+ * Manage the abstract syntax tree resulting from parsing
+ * command lines from a simple shell grammar.
+ *
+ * Refactored by Godmar Back for CS 3214 Summer 2020
+ * Virginia Tech.
+ */
+#include <stdio.h>
+#include <sys/types.h>
+#include <limits.h>
+#include <stdlib.h>
+
+#include "shell-ast.h"
+
+/* Create new command structure.  Takes ownership of argv. */
+struct ast_command * 
+ast_command_create(char ** argv, bool dup_stderr_to_stdout)
+{
+    struct ast_command *cmd = malloc(sizeof *cmd);
+
+    cmd->argv = argv;
+    cmd->dup_stderr_to_stdout = dup_stderr_to_stdout;
+    return cmd;
+}
+
+/* Create a new pipeline */
+struct ast_pipeline * ast_pipeline_create(char *iored_input, 
+                                          char *iored_output, 
+                                          bool append_to_output)
+{
+    struct ast_pipeline *pipe = malloc(sizeof *pipe);
+
+    list_init(&pipe->commands);
+    pipe->iored_output = iored_output;
+    pipe->iored_input = iored_input;
+    pipe->append_to_output = append_to_output;
+    pipe->bg_job = false;
+    return pipe;
+}
+
+/* Add a new command to this pipeline */
+void
+ast_pipeline_add_command(struct ast_pipeline *pipe, struct ast_command *cmd)
+{
+    list_push_back(&pipe->commands, &cmd->elem);
+}
+
+/* Create an empty command line */
+struct ast_command_line *
+ast_command_line_create_empty(void)
+{
+    struct ast_command_line *cmdline = malloc(sizeof *cmdline);
+
+    list_init(&cmdline->pipes);
+    return cmdline;
+}
+
+/* Create a command line with a single pipeline */
+struct ast_command_line *
+ast_command_line_create(struct ast_pipeline *pipe)
+{
+    struct ast_command_line *cmdline = ast_command_line_create_empty();
+
+    list_push_back(&cmdline->pipes, &pipe->elem);
+    return cmdline;
+}
+
+/* Print ast_command structure to stdout */
+void
+ast_command_print(struct ast_command *cmd)
+{
+    char **p = cmd->argv;
+
+    printf("  Command:");
+    while (*p)
+        printf(" %s", *p++);
+
+    printf("\n");
+
+    if (cmd->dup_stderr_to_stdout)
+        printf("  stderr shall also be redirected\n");
+}
+  
+/* Print ast_pipeline structure to stdout */
+void
+ast_pipeline_print(struct ast_pipeline *pipe)
+{
+    int i = 1;
+
+    printf(" Pipeline consists of %ld commands\n", list_size(&pipe->commands));
+    for (struct list_elem * e = list_begin(&pipe->commands); 
+         e != list_end(&pipe->commands); 
+         e = list_next(e)) {
+        struct ast_command *cmd = list_entry(e, struct ast_command, elem);
+
+        printf(" %d. ", i++);
+        ast_command_print(cmd);
+    }
+
+    if (pipe->iored_output)
+        printf("  the stdout of the last command %ss to %s\n", 
+                pipe->append_to_output ? "append" : "write",
+                pipe->iored_output);
+
+    if (pipe->iored_input)
+        printf("  stdin of the first command reads from %s\n", pipe->iored_input);
+
+    if (pipe->bg_job)
+        printf("  - is a background job\n");
+    else
+        printf("  - should be started as a regular foreground job\n");
+}
+
+/* Print ast_command_line structure to stdout */
+void 
+ast_command_line_print(struct ast_command_line *cmdline)
+{
+    printf("Command line\n");
+    for (struct list_elem * e = list_begin (&cmdline->pipes); 
+         e != list_end (&cmdline->pipes); 
+         e = list_next (e)) {
+        struct ast_pipeline *pipe = list_entry(e, struct ast_pipeline, elem);
+
+        printf(" ------------- \n");
+        ast_pipeline_print(pipe);
+    }
+    printf("==========================================\n");
+}
+
+/* Deallocation functions. */
+void 
+ast_command_line_free(struct ast_command_line *cmdline)
+{
+    for (struct list_elem * e = list_begin(&cmdline->pipes); e != list_end(&cmdline->pipes); ) {
+        struct ast_pipeline *pipe = list_entry(e, struct ast_pipeline, elem);
+        e = list_remove(e);
+        ast_pipeline_free(pipe);
+    }
+    free(cmdline);
+}
+
+void 
+ast_pipeline_free(struct ast_pipeline *pipe)
+{
+    for (struct list_elem * e = list_begin(&pipe->commands); e != list_end(&pipe->commands); ) {
+        struct ast_command *cmd = list_entry(e, struct ast_command, elem);
+        e = list_remove(e);
+        ast_command_free(cmd);
+    }
+    if (pipe->iored_input)
+        free(pipe->iored_input);
+
+    if (pipe->iored_output)
+        free(pipe->iored_output);
+
+    free(pipe);
+}
+
+void 
+ast_command_free(struct ast_command * cmd)
+{
+    char ** p = cmd->argv;
+    while (*p) {
+        free(*p++);
+    }
+    free(cmd->argv);
+    free(cmd);
+}
+
+
+
+this is signal_support.c
+/*
+ * Signal-related utility functions
+ *
+ * Refactored by Godmar Back for CS 3214 Summer 2020
+ * Virginia Tech.
+ */
+
+#include <signal.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "signal_support.h"
+#include "utils.h"
+
+/* Return true if this signal is blocked */
+bool 
+signal_is_blocked(int sig)
+{
+    sigset_t mask;
+    if (sigprocmask(0, NULL, &mask) == -1)
+        utils_error("sigprocmask failed while retrieving current mask");
+
+    return sigismember(&mask, sig);
+}
+
+/* Helper for signal_block and signal_unblock */
+static bool
+__mask_signal(int sig, int how)
+{
+    sigset_t mask, omask;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    if (sigprocmask(how, &mask, &omask) != 0)
+        utils_error("sigprocmask failed for %d/%d", sig, how);
+    return sigismember(&omask, sig);
+}
+
+/* Block a signal. Returns true it was blocked before */
+bool 
+signal_block(int sig)
+{
+    return __mask_signal(sig, SIG_BLOCK);
+}
+
+/* Unblock a signal. Returns true it was blocked before */
+bool 
+signal_unblock(int sig)
+{
+    return __mask_signal(sig, SIG_UNBLOCK);
+}
+
+/* Install signal handler for signal 'sig' */
+void
+signal_set_handler(int sig, sa_sigaction_t handler)
+{
+    sigset_t emptymask;
+    if (sig != SIGCHLD) {
+        fprintf(stderr,
+            "For the cush project, the only signal you need to catch\n"
+            "is SIGCHLD.  In particular, implementing Ctrl-Z and Ctrl-C\n"
+            "for child process does not require signal handling on the\n"
+            "part of the shell.\n"
+            "The only reason to handle SIGINT and/or SIGTSTP by the shell\n"
+            "itself is if you wanted to prevent a user from using Ctrl-Z/C\n"
+            "from affecting the shell itself while it is sitting at the prompt\n"
+            "Remove this statement if you know what you're doing\n"
+        );
+        abort();
+    }
+    sigemptyset(&emptymask);
+    struct sigaction sa = {
+        .sa_sigaction = handler,
+        /* do not block any additional signals (besides 'sig') when
+         * signal handler is entered. */
+        .sa_mask = emptymask,
+        /* restart system calls when possible */
+        .sa_flags = SA_RESTART | SA_SIGINFO
+    };
+
+    if (sigaction(sig, &sa, NULL) != 0)
+        utils_fatal_error("sigaction failed for signal %d", sig);
+}
+
+
+
+This is utils.c
+/*
+ * Utility functions for printing error messages
+ */
+
+#include <termios.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <assert.h>
+
+#include "utils.h"
+
+/* Utility function for utils_fatal_error and utils_error */
+static void 
+print_error_helper(char *fmt, va_list ap)
+{
+    char errmsg[1024];
+
+    strerror_r(errno, errmsg, sizeof errmsg);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "%s\n", errmsg);
+}
+
+/* Print information about the last syscall error */
+void 
+utils_error(char *fmt, ...) 
+{
+    va_list ap;
+    va_start(ap, fmt);
+    print_error_helper(fmt, ap);
+    va_end(ap);
+}
+
+/* Print information about the last syscall error and then exit */
+void
+utils_fatal_error(char *fmt, ...) 
+{
+    va_list ap;
+    va_start(ap, fmt);
+    print_error_helper(fmt, ap);
+    va_end(ap);
+    exit(EXIT_FAILURE);
+}
+
+
+/* Set the 'close-on-exec' flag on fd, return error indicator */
+int
+utils_set_cloexec(int fd)
+{
+    int oldflags = fcntl (fd, F_GETFD, 0);
+    if (oldflags < 0)
+        return oldflags;
+
+    return fcntl(fd, F_SETFD, oldflags | FD_CLOEXEC);
+}
+
+
+this is termstate_management.c:
+/*
+ * Utility functions to support managing the terminal 
+ * state for a job control shell.
+ *
+ * Refactored for CS 3214 Summer 2020 Virginia Tech.
+ */
+
+#include <termios.h>
+#include <errno.h>
+#include <stddef.h>
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+#include "termstate_management.h"
+#include "utils.h"
+#include "signal_support.h"
+
+static int terminal_fd = -1;           /* The controlling terminal */
+static struct termios saved_tty_state; /* The state of the terminal when shell
+                                           was started. */
+static int shell_pgrp;          /* The pgrp of the shell when it started */
+
+/* Initialize tty support. */
+void
+termstate_init(void)
+{
+    char *tty;
+    assert(terminal_fd == -1 || !!!"termstate_init already called");
+
+    terminal_fd = open(tty = ctermid(NULL), O_RDWR);
+    if (terminal_fd == -1)
+        utils_fatal_error("opening controlling terminal %s failed: ", tty);
+
+    if (utils_set_cloexec(terminal_fd))
+        utils_fatal_error("cannot mark terminal fd FD_CLOEXEC");
+
+    shell_pgrp = getpgrp();
+    termstate_sample();
+}
+
+/* Save current terminal settings.
+ * This function is used when a job is suspended.*/
+void 
+termstate_save(struct termios *saved_tty_state)
+{
+    int rc = tcgetattr(terminal_fd, saved_tty_state);
+    if (rc == -1)
+        utils_fatal_error("tcgetattr failed: ");
+}
+
+/* Restore terminal to saved settings.
+ * This function is used when resuming a suspended job. */
+static void
+termstate_restore(struct termios *saved_tty_state)
+{
+    int rc;
+
+retry:
+    rc = tcsetattr(terminal_fd, TCSADRAIN, saved_tty_state);
+    if (rc == -1) {
+        /* tcsetattr, apparently, does not restart even with SA_RESTART,
+         * so repeat call on EINTR. */
+        if (errno == EINTR)
+            goto retry;
+
+        utils_fatal_error("could not restore tty attributes tcsetattr: ");
+    }
+}
+
+/* Get a file descriptor that refers to controlling terminal */
+int
+termstate_get_tty_fd(void)
+{
+    assert(terminal_fd != -1 || !!!"termstate_init() must be called");
+    return terminal_fd;
+}
+
+/**
+ * Assign ownership of the terminal to process group
+ * pgrp, restoring its terminal state if provided.
+ *
+ * Before printing a new prompt, the shell should
+ * invoke this function with its own process group
+ * id (obtained on startup via getpgrp()) and a
+ * sane terminal state (obtained on startup via
+ * termstate_init()).
+ */
+void
+termstate_give_terminal_to(struct termios *pg_tty_state, pid_t pgrp)
+{
+    signal_block(SIGTTOU);
+    int rc = tcsetpgrp(termstate_get_tty_fd(), pgrp);
+    if (rc == -1)
+        utils_fatal_error("tcsetpgrp: ");
+
+    if (pg_tty_state)
+        termstate_restore(pg_tty_state);
+    signal_unblock(SIGTTOU);
+}
+
+void 
+termstate_give_terminal_back_to_shell(void)
+{
+    assert (shell_pgrp > 0 || !!!"termstate_init was not called");
+    termstate_give_terminal_to(&saved_tty_state, shell_pgrp);
+}
+
+void
+termstate_sample(void)
+{
+    termstate_save(&saved_tty_state);
+}
+
+pid_t
+termstate_get_current_terminal_owner(void)
+{
+    pid_t rc = tcgetpgrp(termstate_get_tty_fd());
+    if (rc == -1)
+        utils_fatal_error("tcgetpgrp: ");
+
+    return rc;
+}
+

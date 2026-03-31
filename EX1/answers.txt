@@ -1,0 +1,63 @@
+a) Process Information
+
+Process    PID      Parent PID   Process Group ID   State
+----------------------------------------------------------
+dpipe-360  107059   104505       10003              S
+wc         107060   107059       10003              S
+gnetcat    107061   107059       10003              S
+
+b) All processes are in the "Blocked (S)" state.
+
+c) File Descriptor Table
+
+File Descriptor   dpipe-ABC        wc                  gnetcat6
+---------------------------------------------------------------
+0                /dev/pts/84      pipe: [514822]      pipe: [514823]
+1                /dev/pts/84      pipe: [514823]      pipe: [514822]
+2                /dev/pts/84      /dev/pts/84         /dev/pts/84
+3                N/O              N/O                socket: [519995]
+1)	a) 
+execve("/home/courses/cs3214/bin/dpipe.variants/dpipe-360", ["/home/courses/cs3214/bin/dpipe.v"..., "wc", "gnetcat6", "-l", "12068"], 0x7fffd7568268 /* 56 vars */) = 0
+pipe2([3, 4], O_CLOEXEC)                = 0
+pipe2([5, 6], O_CLOEXEC)                = 0
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7f9f69b39a10) = 1053864
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7f9f69b39a10) = 1053865
+close(6)                                = 0
+close(3)                                = 0
+close(5)                                = 0
+close(4)                                = 0
+wait4(1053865, NULL, 0, NULL)           = 1053865
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1053865, si_uid=30623, si_status=0, si_utime=0, si_stime=0} ---
+wait4(1053864, NULL, 0, NULL)           = 1053864
+exit_group(0)                           = ?
+
+b) set_robust_list(0x7f9f69b39a20, 24)     = 0
+write(2, "Starting: wc\n", 13)          = 13
+dup2(6, 1)                              = 1
+dup2(3, 0)                              = 0
+
+c) set_robust_list(0x7f9f69b39a20, 24)     = 0
+write(2, "Starting: gnetcat6\n", 19)    = 19
+dup2(4, 1)                              = 1
+dup2(5, 0)                              = 0
+
+d) 
+1063637 read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\220\227\2\0\0\0\0\0"..., 832) = 832
+1063637 wait4(1063639,  <unfinished ...>
+1063639 read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\220\227\2\0\0\0\0\0"..., 832) = 832
+1063638 read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\220\227\2\0\0\0\0\0"..., 832) = 832
+1063638 read(3, "# Locale name alias data base.\n#"..., 4096) = 2998
+1063639 accept(3,  <unfinished ...>
+1063638 read(3, "", 4096)               = 0
+1063638 read(0,  <unfinished ...>
+1063637 <... wait4 resumed>NULL, 0, NULL) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+
+• What is the state for each process, using the nomenclature of the simplified process state diagram discussed in lecture? 
+All three processes are in the Blocked State.
+• Which process is in which system call? 
+dpipe is in wait4() because it is waiting for its children to finish
+wc is in read() because it is waiting for a client to connect
+gnetcat6 is in accept() because it is waiting for input from  a pipe
+• How can each process’s state be explained from the semantics of that system call?
+It was noticeable because the system calls had the phrase unfinished if an involved process was in the blocked state, like wait4(1063639,  <unfinished ...>. I noticed the pid for the dpipe, the wc, and the gnetcat6, and observed what each process was system calling. I also did not get this at the first try, so the pids for each process changed. 
+

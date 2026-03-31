@@ -1,0 +1,8 @@
+/hello
+*.o
+/outputexit
+/outputabort
+/output
+/readwrite
+/stdio
+/stdio2
